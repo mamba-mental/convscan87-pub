@@ -5,6 +5,7 @@ import os, sys, io, re, json, time, base64, subprocess, tempfile, threading
 from concurrent.futures import ThreadPoolExecutor
 
 KIND = os.environ.get('KIND', 'img')
+MAN = os.environ.get('MANIFEST', 'manifests/all_items.txt')
 START = int(os.environ.get('START', '0'))
 END = int(os.environ.get('END', '60'))
 THREADS = int(os.environ.get('THREADS', '10'))
@@ -94,7 +95,7 @@ def main():
     import boto3
     from botocore.config import Config
     lines = []
-    for line in open('manifests/all_items.txt'):
+    for line in open(MAN):
         line = line.rstrip('\n')
         if not line: continue
         p = line.split('\t'); lines.append((p[0], int(p[1]) if len(p) > 1 and p[1].isdigit() else 0))
