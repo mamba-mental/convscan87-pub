@@ -75,7 +75,7 @@ def img_text(b):
             errors.append('timeout psm'+psm)
         except Exception as ex:
             errors.append('ocrerr:'+repr(ex)[:60])
-    texts.append('\n'.join(PRINT_RE.findall(b)[:20000]).decode('utf-8', 'ignore'))
+    texts.append(b'\n'.join(PRINT_RE.findall(b)[:20000]).decode('utf-8', 'ignore'))
     return '\n'.join(texts)
 
 
