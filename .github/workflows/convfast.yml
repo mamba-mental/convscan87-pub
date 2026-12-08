@@ -6,8 +6,12 @@ on:
         description: 'img|pdf500'
         required: true
         default: 'img'
+      man:
+        description: 'manifest path'
+        required: true
+        default: 'manifests/img_sorted.txt'
       start:
-        description: 'start line index in manifests/all_items.txt'
+        description: 'start line index'
         required: true
         default: '0'
       end:
@@ -40,6 +44,7 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           KIND: ${{ inputs.kind }}
+          MANIFEST: ${{ inputs.man }}
           START: ${{ inputs.start }}
           END: ${{ inputs.end }}
           THREADS: ${{ inputs.threads }}
