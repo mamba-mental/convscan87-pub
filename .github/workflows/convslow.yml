@@ -1,0 +1,60 @@
+name: convslow
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: 'img'
+        required: true
+        default: 'img'
+      man:
+        description: 'manifest path'
+        required: true
+        default: 'manifests/img_sorted.txt'
+      start:
+        description: 'start line index'
+        required: true
+        default: '0'
+      end:
+        description: 'end line index'
+        required: true
+        default: '1'
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: |
+          sudo apt-get -qq update >/dev/null 2>&1 || true
+          sudo apt-get -qq install -y tesseract-ocr tesseract-ocr-eng >/dev/null 2>&1 || true
+          python3 -m pip -q install --disable-pip-version-check boto3 pillow pillow-heif
+      - name: scan
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          OMP_THREAD_LIMIT: '1'
+          OMP_NUM_THREADS: '1'
+          KIND: ${{ inputs.kind }}
+          MANIFEST: ${{ inputs.man }}
+          START: ${{ inputs.start }}
+          END: ${{ inputs.end }}
+          OUTDIR: out
+        run: python3 convslow.py
+      - name: show
+        if: always()
+        run: |
+          head -c 3000 out/summary.json || true
+          echo; cat out/hits.jsonl 2>/dev/null | head -c 3000 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cs-${{ inputs.kind }}-${{ inputs.start }}-${{ inputs.end }}-${{ github.run_id }}
+          path: |
+            out/hits.jsonl
+            out/processed.txt
+            out/summary.json
+          if-no-files-found: ignore
+          retention-days: 3
