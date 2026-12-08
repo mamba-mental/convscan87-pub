@@ -21,11 +21,11 @@ on:
       threads:
         description: 'threads'
         required: false
-        default: '12'
+        default: '4'
       budget:
         description: 'soft budget minutes'
         required: false
-        default: '100'
+        default: '110'
 permissions:
   contents: read
 jobs:
@@ -43,6 +43,8 @@ jobs:
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          OMP_THREAD_LIMIT: '1'
+          OMP_NUM_THREADS: '1'
           KIND: ${{ inputs.kind }}
           MANIFEST: ${{ inputs.man }}
           START: ${{ inputs.start }}
