@@ -1,0 +1,181 @@
+name: convscan87
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: 'img|pdf500'
+        required: true
+        default: 'img'
+      shard:
+        description: 'shard index'
+        required: true
+        default: '0'
+      max_minutes:
+        description: 'soft time budget minutes'
+        required: true
+        default: '75'
+concurrency:
+  group: convscan87-${{ inputs.kind }}-${{ inputs.shard }}
+  cancel-in-progress: false
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: |
+          sudo apt-get -qq update >/dev/null 2>&1 || true
+          sudo apt-get -qq install -y tesseract-ocr >/dev/null 2>&1 || true
+          python3 -m pip -q install --disable-pip-version-check boto3 pymupdf pillow pillow-heif
+          tesseract --version | head -1
+      - name: scan
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          KIND: ${{ inputs.kind }}
+          SHARD: ${{ inputs.shard }}
+          MAX_MINUTES: ${{ inputs.max_minutes }}
+        run: |
+          python3 - <<'PY'
+          import os, io, re, json, time, base64, subprocess, tempfile, threading
+          import boto3
+          from botocore.config import Config
+          from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
+
+          BUCKET='agentx-resources'; REGION='us-west-2'
+          KIND=os.environ.get('KIND','img'); SHARD=os.environ.get('SHARD','0')
+          MAXMIN=float(os.environ.get('MAX_MINUTES','75'))
+          T0=time.time(); DEADLINE=T0+MAXMIN*60
+          OUT='out'; os.makedirs(OUT,exist_ok=True)
+          HITS=os.path.join(OUT,'hits.jsonl'); PROC=os.path.join(OUT,'processed.txt'); SUM=os.path.join(OUT,'summary.json')
+          lock=threading.Lock(); counts={'done':0,'bytes':0,'errors':0,'hits':0}; errors=[]
+          hits_f=open(HITS,'a'); proc_f=open(PROC,'a')
+          MAN=f'manifests/{KIND}_{SHARD}.b64'
+          import base64 as _b
+          items=[tuple(json.loads(_b.b64decode(l).decode())) for l in open(MAN) if l.strip()]
+          print('worklist',KIND,SHARD,len(items),flush=True)
+
+          KEY_RE=re.compile(r'(sk-ant-[A-Za-z0-9_\-]{20,}|sk-proj-[A-Za-z0-9_\-]{20,}|sk-svcacct-[A-Za-z0-9_\-]{20,}|sk-admin-[A-Za-z0-9_\-]{20,}|sk-or-v1-[A-Za-z0-9_\-]{20,}|xai-[A-Za-z0-9_\-]{20,}|AIzaSy[A-Za-z0-9_\-]{30,}|gsk_[A-Za-z0-9_\-]{20,}|pplx-[A-Za-z0-9_\-]{20,}|hf_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{32,})')
+          ASSIGN_RE=re.compile(r'(?i)([A-Z0-9_]{0,40}(?:API_?KEY|TOKEN|SECRET|BASE_?URL|PRIVATE_KEY)[A-Z0-9_]{0,20})\s*[=:]\s*["\']?([^\s"\']{12,200})')
+          BEARER_RE=re.compile(r'Authorization\s*[:=]\s*["\']?Bearer\s+([A-Za-z0-9_\-\.]{16,})')
+          SA_RE=re.compile(r'(service_account|private_key_id|BEGIN [A-Z ]*PRIVATE KEY|client_email|aiplatform\.googleapis\.com|token_uri)')
+          B64_RE=re.compile(r'(?<![A-Za-z0-9+/=])([A-Za-z0-9+/]{48,}={0,2})(?![A-Za-z0-9+/=])')
+          HEX_RE=re.compile(r'(?<![0-9a-fA-F])([0-9a-fA-F]{40,})(?![0-9a-fA-F])')
+          PLACE=('your_','xxx','example','placeholder','${','sk-sua','****')
+
+          def match_text(t,name,sz):
+              out=[]
+              if not t: return out
+              for m in KEY_RE.finditer(t):
+                  v=m.group(1)
+                  if any(p in v.lower() for p in PLACE): continue
+                  out.append((v,name,sz,t[max(0,m.start()-120):m.end()+120]))
+              for m in ASSIGN_RE.finditer(t):
+                  v=m.group(2)
+                  if len(v)>=12 and not v.lower().startswith(('http','true','false','none','null')) and not any(p in v.lower() for p in PLACE):
+                      out.append((m.group(1)+'='+v[:200],name,sz,t[max(0,m.start()-120):m.end()+120]))
+              for m in BEARER_RE.finditer(t):
+                  out.append(('Bearer:'+m.group(1),name,sz,t[max(0,m.start()-120):m.end()+120]))
+              feats=sum(1 for f in ('service_account','private_key_id','BEGIN PRIVATE KEY','client_email','aiplatform.googleapis.com') if f in t)
+              if feats>=3:
+                  i=SA_RE.search(t).start(); out.append(('SA_JSON_FEATURE',name,sz,t[max(0,i-200):i+400]))
+              for rx,dec in ((B64_RE,lambda s:base64.b64decode(s+'='*(-len(s)%4))),(HEX_RE,lambda s:bytes.fromhex(s))):
+                  for m in list(rx.finditer(t))[:15]:
+                      try: s2=dec(m.group(1)).decode('utf-8','ignore')
+                      except Exception: continue
+                      m2=KEY_RE.search(s2)
+                      if m2: out.append((m2.group(1),name+'(decoded)',sz,s2[max(0,m2.start()-80):m2.end()+80]))
+              return out
+
+          def ocr_bytes(b,ext,tmp,tag):
+              from PIL import Image, ImageOps
+              try:
+                  import pillow_heif; pillow_heif.register_heif_opener()
+              except Exception: pass
+              try:
+                  import pillow_avif
+              except Exception: pass
+              im=Image.open(io.BytesIO(b)); im=ImageOps.exif_transpose(im)
+              if im.mode not in ('RGB','L'): im=im.convert('RGB')
+              w,h=im.size; mx=max(w,h)
+              if mx>1600:
+                  r=1600.0/mx; im=im.resize((max(1,int(w*r)),max(1,int(h*r))))
+              p=os.path.join(tmp,tag+'.png'); im.save(p)
+              txt=''
+              for psm in ('3','6','11'):
+                  try:
+                      o=subprocess.run(['tesseract',p,'stdout','-l','eng','--psm',psm,'-c','tessedit_parallelize=0'],capture_output=True,timeout=120).stdout.decode('utf-8','ignore')
+                  except Exception as e:
+                      errors.append('ocr:'+tag+':'+repr(e)[:60]); o=''
+                  txt+='\n'+o
+                  if len(txt.strip())>60: break
+              return txt
+
+          def process(key,sz):
+              b=s3.get_object(Bucket=BUCKET,Key=key)['Body'].read()
+              e=key.rsplit('.',1)[-1].lower()
+              if KIND=='img':
+                  try:
+                      from PIL import Image as I; I.MAX_IMAGE_PIXELS=None
+                  except Exception: pass
+                  text=''
+                  with tempfile.TemporaryDirectory() as td:
+                      try: text=ocr_bytes(b,e,td,'im')
+                      except Exception as ee: errors.append('ocrfail:'+key[-40:]+':'+repr(ee)[:60])
+                  raw=re.sub(rb'[^\x20-\x7e\n]{3,}',b'\n',b).decode('ascii','ignore')
+                  return text+'\n'+raw[:300000]
+              else:
+                  import fitz
+                  doc=fitz.open(stream=b,filetype='pdf'); n=doc.page_count; parts=[]
+                  for i in range(min(n,40)):
+                      try: parts.append(doc[i].get_text())
+                      except Exception: pass
+                  text='\n'.join(parts)
+                  if len(text.strip())<30 and n>0:
+                      try:
+                          pix=doc[0].get_pixmap(dpi=150)
+                          with tempfile.TemporaryDirectory() as td:
+                              text+='\n'+ocr_bytes(pix.tobytes('png'),'png',td,'p1')
+                      except Exception as ee: errors.append('pdfocr:'+key[-40:]+':'+repr(ee)[:60])
+                  doc.close(); return text
+
+          def handle(key,sz):
+              try: text=process(key,sz)
+              except Exception as e:
+                  with lock:
+                      counts['errors']+=1
+                      if len(errors)<200: errors.append('proc:'+key[-50:]+':'+repr(e)[:100])
+                  return
+              ms=match_text(text,key,sz)
+              with lock:
+                  counts['done']+=1; counts['bytes']+=sz; proc_f.write(key+'\n')
+                  for v,name,size,ctx in ms:
+                      hits_f.write(json.dumps({'key':v[:500],'object':name,'size':size,'ctx':ctx[:600].replace('\n',' ')},ensure_ascii=False)+'\n')
+                      counts['hits']+=1
+                  if counts['done']%50==0:
+                      hits_f.flush(); proc_f.flush(); print('progress',counts,'elapsed',int(time.time()-T0),flush=True)
+
+          s3=boto3.client('s3',region_name=REGION,config=Config(retries={'max_attempts':3},max_pool_connections=16,read_timeout=120))
+          futs=set()
+          with ThreadPoolExecutor(max_workers=8) as ex:
+              for k,sz in items:
+                  if time.time()>DEADLINE: break
+                  futs.add(ex.submit(handle,k,sz))
+                  if len(futs)>=8:
+                      done,_=wait(futs,return_when=FIRST_COMPLETED)
+                      futs-=done
+              for f in as_completed(futs): pass
+          summary={'kind':KIND,'shard':SHARD,'worklist':len(items),'done':counts['done'],'bytes':counts['bytes'],'errors':counts['errors'],'hits':counts['hits'],'elapsed_s':int(time.time()-T0),'deadline_hit':time.time()>DEADLINE,'error_sample':errors[:50]}
+          json.dump(summary,open(SUM,'w'),ensure_ascii=False,indent=1)
+          print(json.dumps(summary),flush=True)
+          hits_f.flush(); proc_f.flush()
+          PY
+      - name: artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: convscan-${{ inputs.kind }}-${{ inputs.shard }}
+          path: out/
+          retention-days: 3
+          if-no-files-found: warn
